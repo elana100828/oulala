@@ -6,3 +6,6 @@ node_modules/
 brain/
 logs/
 __pycache__/
+sessions-archive/
+.sessions-archive.lock
+.brain-sync.lock
