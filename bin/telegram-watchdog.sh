@@ -7,7 +7,9 @@
 #       hijacks the bot token; or
 #   (b) the poll lock IS owned by Oulala, but the poller was respawned long
 #       after its session booted — the "connected but not delivering" failure
-#       (see poller_freshly_respawned below).
+#       (see poller_freshly_respawned below); or
+#   (c) the session is WEDGED — alive and holding the line, but its event loop
+#       has stalled so it no longer processes messages (see session_wedged).
 #
 # Pure shell ON PURPOSE: a Claude-based watchdog would itself boot a Telegram
 # poller and become the hijacker. This must never spawn a Claude session.
@@ -25,6 +27,7 @@ PAUSE="$HOME/.oulala/.watchdog-paused"
 COOLDOWN=90    # seconds — don't stack restarts while a fresh boot settles
 RESPAWN_GAP=180  # seconds — a poller booting more than this long after its
                  # session is a mid-session respawn (healthy boots: ~1-2s).
+ZSTATE="$HOME/.oulala/logs/.watchdog-zombie"  # last-seen wedged-session zombie
 
 ts() { date '+%Y-%m-%d %H:%M:%S'; }
 
@@ -95,6 +98,34 @@ poller_freshly_respawned() {
   [ $((bstart - sstart)) -gt "$RESPAWN_GAP" ]
 }
 
+# Echo the pid of a zombie (defunct) child of the Oulala session, if any. A
+# session that has stopped running its event loop stops REAPING children, so
+# zombies pile up under it; a healthy session reaps within milliseconds.
+session_zombie_child() {
+  local sess
+  sess=$(session_pid_of "$(lock_holder_pid)") || return 1
+  ps -axo pid=,ppid=,stat= 2>/dev/null | awk -v s="$sess" '$2==s && $3 ~ /^Z/ {print $1; exit}'
+}
+
+# True if the Oulala session is WEDGED — alive and still holding the poll lock,
+# but its event loop has stalled (deadlocked on a backgrounded command, internal
+# hang, etc.) so it no longer processes messages. Signature: a defunct child the
+# session has failed to reap. The poller stays "connected" throughout, so the
+# ownership and respawn checks miss this — only a session-liveness check catches
+# it. Confirmed across two ticks (≥1 watchdog interval) so we never trip on the
+# sub-second gap between a child exiting and a healthy reap. The 2026-06-12
+# outage was exactly this: a session deadlocked on a backgrounded whole-disk
+# scan, leaving an unreaped zombie, while the poller stayed up.
+session_wedged() {
+  local z prev
+  z=$(session_zombie_child)
+  if [ -z "$z" ]; then rm -f "$ZSTATE" 2>/dev/null; return 1; fi
+  prev=$(cat "$ZSTATE" 2>/dev/null)
+  [ "$prev" = "$z" ] && return 0          # same zombie still here a tick later → wedged
+  echo "$z" > "$ZSTATE"                    # first sighting — wait one more tick to confirm
+  return 1
+}
+
 mkdir -p "$(dirname "$LOG")"
 
 # Respect an intentional stop: `oulala stop` creates the pause file.
@@ -105,8 +136,10 @@ reason=""
 if owned_by_oulala; then
   if poller_freshly_respawned; then
     reason="poller respawned mid-session (half-wired: consuming Telegram updates but not delivering them)"
+  elif session_wedged; then
+    reason="session wedged (defunct child unreaped across ticks — event loop stalled, not processing messages)"
   else
-    exit 0   # healthy: Oulala owns the line and the poller booted with its session
+    exit 0   # healthy: Oulala owns the line, poller booted with its session, no stalled event loop
   fi
 else
   reason="poll-lock NOT held by Oulala"
